@@ -19,13 +19,17 @@ export CGO_LDFLAGS := $(CLANG_FLAGS) $(patsubst -Wl$(comma)--build-id=%,-Wl$(com
 export GOARCH := $(NDK_GO_ARCH_MAP_$(ANDROID_ARCH_NAME))
 export GOOS := android
 export CGO_ENABLED := 1
+# Build with exactly the Go prepared below: with GOTOOLCHAIN=auto, a go.mod newer than
+# GO_VERSION makes go download a stock toolchain without goruntime-boottime-over-monotonic.diff.
+export GOTOOLCHAIN := local
 
-GO_VERSION := 1.24.2
+# Must be >= the go directive in go.mod (GOTOOLCHAIN=local refuses to build otherwise)
+GO_VERSION := 1.26.12
 GO_PLATFORM := $(shell uname -s | tr '[:upper:]' '[:lower:]')-$(NDK_GO_ARCH_MAP_$(shell uname -m))
 GO_TARBALL := go$(GO_VERSION).$(GO_PLATFORM).tar.gz
-GO_HASH_darwin-amd64 := 238d9c065d09ff6af229d2e3b8b5e85e688318d69f4006fb85a96e41c216ea83
-GO_HASH_darwin-arm64 := b70f8b3c5b4ccb0ad4ffa5ee91cd38075df20fdbd953a1daedd47f50fbcff47a
-GO_HASH_linux-amd64 := 68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad
+GO_HASH_darwin-amd64 := 2fe7122cfcb50fd1e41e804402900c9ff142bd00aa9e4ffaa0de4f0340b0b5e6
+GO_HASH_darwin-arm64 := 8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d
+GO_HASH_linux-amd64 := 625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
 
 default: $(DESTDIR)/libwg-go.so
 
