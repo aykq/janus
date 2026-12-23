@@ -4,7 +4,6 @@ import org.amnezia.awg.databinding.Keyed
 import org.amnezia.awg.databinding.ObservableSortedKeyedArrayList
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
-import org.junit.Ignore
 import org.junit.Test
 
 class TunnelOrderTest {
@@ -21,7 +20,6 @@ class TunnelOrderTest {
         names.forEach { assertEquals(it, list[it]?.key) }
     }
 
-    @Ignore("BUG: names differing only in case compare as greater both ways, so one of them cannot be looked up")
     @Test
     fun namesDifferingOnlyInCaseAreBothFound() {
         val list = list("Home", "home")

@@ -51,4 +51,14 @@ public class KeyPair {
     public Key getPublicKey() {
         return publicKey;
     }
+
+    @Override
+    public boolean equals(final Object obj) {
+        return obj instanceof KeyPair && privateKey.equals(((KeyPair) obj).privateKey);
+    }
+
+    @Override
+    public int hashCode() {
+        return privateKey.hashCode();
+    }
 }

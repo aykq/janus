@@ -37,6 +37,10 @@ public final class InetEndpoint {
     private Instant lastResolution = Instant.EPOCH;
     @Nullable private InetEndpoint resolved;
 
+    public interface HostResolver {
+        InetAddress[] resolve(String host) throws UnknownHostException;
+    }
+
     private InetEndpoint(final String host, final boolean isResolved, final int port) {
         this.host = host;
         this.isResolved = isResolved;
@@ -94,23 +98,44 @@ public final class InetEndpoint {
             //TODO(zx2c4): Implement a real timeout mechanism using DNS TTL
             if (Duration.between(lastResolution, Instant.now()).toMinutes() > 1) {
                 try {
-                    // Prefer v4 endpoints over v6 to work around DNS64 and IPv6 NAT issues.
-                    final InetAddress[] candidates = InetAddress.getAllByName(host);
-                    InetAddress address = candidates[0];
-                    for (final InetAddress candidate : candidates) {
-                        if (candidate instanceof Inet4Address) {
-                            address = candidate;
-                            break;
-                        }
-                    }
-                    resolved = new InetEndpoint(address.getHostAddress(), true, port);
-                    lastResolution = Instant.now();
+                    resolve(InetAddress::getAllByName);
                 } catch (final UnknownHostException e) {
                     resolved = null;
                 }
             }
             return Optional.ofNullable(resolved);
         }
+    }
+
+    /**
+     * Look the host up again through {@code resolver}. If that fails, the last known address stays
+     * in use and {@link #getResolved()} does not repeat the lookup right away.
+     */
+    public void refresh(final HostResolver resolver) {
+        if (isResolved)
+            return;
+        synchronized (lock) {
+            try {
+                resolve(resolver);
+            } catch (final UnknownHostException e) {
+                if (resolved != null)
+                    lastResolution = Instant.now();
+            }
+        }
+    }
+
+    private void resolve(final HostResolver resolver) throws UnknownHostException {
+        // Prefer v4 endpoints over v6 to work around DNS64 and IPv6 NAT issues.
+        final InetAddress[] candidates = resolver.resolve(host);
+        InetAddress address = candidates[0];
+        for (final InetAddress candidate : candidates) {
+            if (candidate instanceof Inet4Address) {
+                address = candidate;
+                break;
+            }
+        }
+        resolved = new InetEndpoint(address.getHostAddress(), true, port);
+        lastResolution = Instant.now();
     }
 
     @Override

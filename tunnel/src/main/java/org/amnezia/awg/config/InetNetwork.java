@@ -37,6 +37,8 @@ public final class InetNetwork {
             } catch (final NumberFormatException ignored) {
                 throw new ParseException(Integer.class, maskString);
             }
+            if (rawMask < 0)
+                throw new ParseException(InetNetwork.class, maskString, "Invalid network mask");
             rawAddress = network.substring(0, slash);
         } else {
             maskString = "";

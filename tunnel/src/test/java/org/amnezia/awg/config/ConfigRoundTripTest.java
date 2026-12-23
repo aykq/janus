@@ -9,7 +9,6 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import org.amnezia.awg.backend.SplitPlan;
-import org.junit.Ignore;
 import org.junit.Test;
 
 import java.io.BufferedReader;
@@ -207,26 +206,22 @@ public class ConfigRoundTripTest {
         assertEquals(config.getInterface().getDnsSearchDomains(), parse(config.toAwgQuickString()).getInterface().getDnsSearchDomains());
     }
 
-    @Ignore("BUG: KeyPair has no equals, so identical configs compare unequal and an unchanged save restarts the tunnel")
     @Test
     public void identicalConfigsAreEqual() throws Exception {
         assertEquals(parse(FULL), parse(FULL));
     }
 
-    @Ignore("BUG: DNS line with only search domains is dropped when the config is saved")
     @Test
     public void dnsSearchDomainsSurviveSavingWithoutAServer() throws Exception {
         final Config config = parse(minimal("DNS = corp.example\n", ""));
         assertEquals(config.getInterface().getDnsSearchDomains(), parse(config.toAwgQuickString()).getInterface().getDnsSearchDomains());
     }
 
-    @Ignore("BUG: negative prefix length is accepted and silently becomes a host route")
     @Test
     public void negativeMaskIsRejected() throws IOException {
         assertRejected(minimal("", "AllowedIPs = 10.0.0.0/-8\n"));
     }
 
-    @Ignore("BUG: an empty IncludedApplications line yields one blank app and cancels every exclusion")
     @Test
     public void emptyIncludedApplicationsDoesNotCancelExclusions() throws Exception {
         final Interface iface = parse(minimal("IncludedApplications =\n", "")).getInterface();

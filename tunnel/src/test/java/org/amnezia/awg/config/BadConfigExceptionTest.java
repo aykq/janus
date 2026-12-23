@@ -67,7 +67,6 @@ public class BadConfigExceptionTest {
         }
     }
 
-    @Ignore("BUG: a non-numeric PersistentKeepalive is accepted on import")
     @Test
     public void throws_correctly_with_INVALID_NUMBER_reason() {
         try {
