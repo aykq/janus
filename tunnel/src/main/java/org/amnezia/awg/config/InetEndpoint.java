@@ -98,7 +98,8 @@ public final class InetEndpoint {
             //TODO(zx2c4): Implement a real timeout mechanism using DNS TTL
             if (Duration.between(lastResolution, Instant.now()).toMinutes() > 1) {
                 try {
-                    resolve(InetAddress::getAllByName);
+                    resolved = resolve(InetAddress::getAllByName);
+                    lastResolution = Instant.now();
                 } catch (final UnknownHostException e) {
                     resolved = null;
                 }
@@ -114,17 +115,21 @@ public final class InetEndpoint {
     public void refresh(final HostResolver resolver) {
         if (isResolved)
             return;
+        InetEndpoint found = null;
+        try {
+            // Not under the lock: a slow lookup must not hold up callers that can use the known address.
+            found = resolve(resolver);
+        } catch (final UnknownHostException ignored) {
+        }
         synchronized (lock) {
-            try {
-                resolve(resolver);
-            } catch (final UnknownHostException e) {
-                if (resolved != null)
-                    lastResolution = Instant.now();
-            }
+            if (found != null)
+                resolved = found;
+            if (resolved != null)
+                lastResolution = Instant.now();
         }
     }
 
-    private void resolve(final HostResolver resolver) throws UnknownHostException {
+    private InetEndpoint resolve(final HostResolver resolver) throws UnknownHostException {
         // Prefer v4 endpoints over v6 to work around DNS64 and IPv6 NAT issues.
         final InetAddress[] candidates = resolver.resolve(host);
         InetAddress address = candidates[0];
@@ -134,8 +139,7 @@ public final class InetEndpoint {
                 break;
             }
         }
-        resolved = new InetEndpoint(address.getHostAddress(), true, port);
-        lastResolution = Instant.now();
+        return new InetEndpoint(address.getHostAddress(), true, port);
     }
 
     @Override

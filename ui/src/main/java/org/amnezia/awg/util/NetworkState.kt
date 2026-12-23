@@ -66,7 +66,8 @@ class NetworkState(
                 val networkType = getNetworkType(networkCapabilities)
                 val isValidated = networkCapabilities.hasCapability(NET_CAPABILITY_VALIDATED)
                 Log.d(TAG, "onCapabilitiesChanged: network=$network, type=$networkType, validated=$isValidated")
-                UnderlyingNetwork.setPreferred(network)
+                // Older versions report every matching network here, not only the best one.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) UnderlyingNetwork.setPreferred(network)
                 tracker.onCapabilities(network, networkType, isValidated)?.let { (oldType, newType) ->
                     Log.d(TAG, "Network changed: $oldType -> $newType")
                     handler.post { onNetworkChange(oldType, newType) }

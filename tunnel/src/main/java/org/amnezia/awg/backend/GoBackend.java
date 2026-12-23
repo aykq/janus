@@ -65,6 +65,7 @@ public final class GoBackend implements Backend {
     private volatile int watchdogRetries;
     private volatile int livenessRetries;
     private int startFailures;
+    private long reconnectRequests;
     private final Context context;
     // Guards the fields below against onDestroy(), which must not wait for the lock of this object: stopService() holds that while waiting for it.
     private final Object stateLock = new Object();
@@ -72,7 +73,6 @@ public final class GoBackend implements Backend {
     private volatile long generation;
     // An interface without a device: traffic waits in it instead of leaving unprotected.
     @Nullable private ParcelFileDescriptor blockedTun;
-    @Nullable private volatile VpnService runningService;
     @Nullable private volatile Config currentConfig;
     @Nullable private volatile Tunnel currentTunnel;
     private volatile int currentTunnelHandle = -1;
@@ -350,7 +350,7 @@ public final class GoBackend implements Backend {
             final int attempt = ++livenessRetries;
             Log.w(TAG, "Peer silent for " + LIVENESS_STALL_MS + " ms while sending, reconnecting (attempt "
                     + attempt + '/' + LIVENESS_MAX_RETRIES + ')');
-            reconnect(tunnel, watchedGeneration);
+            reconnect(tunnel, watchedGeneration, 0);
         }, "LivenessWatchdog").start();
     }
 
@@ -362,7 +362,7 @@ public final class GoBackend implements Backend {
             final int attempt = ++watchdogRetries;
             Log.w(TAG, "No handshake within " + HANDSHAKE_WATCHDOG_MS + " ms, reconnecting (attempt "
                     + attempt + '/' + HANDSHAKE_WATCHDOG_MAX_RETRIES + ')');
-            reconnect(tunnel, watchedGeneration);
+            reconnect(tunnel, watchedGeneration, 0);
         }, "HandshakeWatchdog").start();
     }
 
@@ -375,34 +375,38 @@ public final class GoBackend implements Backend {
      * @throws Exception if it failed; the tunnel then keeps its old device or is retried in the background.
      */
     public void reconnect(final Tunnel tunnel) throws Exception {
+        final long request;
         synchronized (this) {
             if (tunnel != currentTunnel)
                 return;
+            request = ++reconnectRequests;
             watchdogRetries = 0;
             livenessRetries = 0;
             startFailures = 0;
         }
-        final Exception failure = reconnect(tunnel, ANY_GENERATION);
+        final Exception failure = reconnect(tunnel, ANY_GENERATION, request);
         if (failure != null)
             throw failure;
     }
 
     // Lookups run outside the lock: a slow one must not hold up the user turning the tunnel off.
     @Nullable
-    private Exception reconnect(final Tunnel tunnel, final long expectedGeneration) {
+    private Exception reconnect(final Tunnel tunnel, final long expectedGeneration, final long request) {
         while (true) {
             final Config config = currentConfig;
             if (tunnel != currentTunnel || config == null)
                 return null;
-            SplitPlan plan = SplitPlan.EMPTY;
             try {
                 refreshEndpoints(config);
-                plan = splitPlan(config);
             } catch (final RuntimeException e) {
-                Log.e(TAG, "Lookups before reconnecting failed", e);
+                Log.e(TAG, "Endpoint lookup before reconnecting failed", e);
             }
+            final SplitPlan plan = splitPlan(config);
             synchronized (this) {
                 if (tunnel != currentTunnel || (expectedGeneration != ANY_GENERATION && expectedGeneration != generation))
+                    return null;
+                // The newest request read the split settings last; an older one must not put its plan back.
+                if (expectedGeneration == ANY_GENERATION && request != reconnectRequests)
                     return null;
                 if (config != currentConfig)
                     continue;
@@ -437,6 +441,7 @@ public final class GoBackend implements Backend {
 
     private void replaceTunnel(final Tunnel tunnel, final Config config, final SplitPlan plan) throws Exception {
         final VpnService service = vpnService.get(0, TimeUnit.NANOSECONDS);
+        service.setOwner(this);
         final String goConfig = config.toAwgUserspaceString();
         // The system routes to the new interface from here on, so the old device can go first and free its listen port.
         final ParcelFileDescriptor tun = establish(service, tunnel, config, plan);
@@ -457,11 +462,22 @@ public final class GoBackend implements Backend {
             blockedTun = duplicate(tun);
         }
         awgTurnOff(oldHandle);
-        final int handle = startDevice(service, tunnel, tun.detachFd(), goConfig);
-        if (publish(service, tunnel, config, handle))
-            launchStatusJob();
-        else
+        final int handle;
+        try {
+            handle = startDevice(service, tunnel, tun.detachFd(), goConfig);
+        } catch (final BackendException e) {
+            // Without the spare descriptor the interface is gone and nothing blocks traffic, so do not claim to be up.
+            if (blockedTun == null && dropDevice() != null) {
+                stopService();
+                tunnel.onStateChange(State.DOWN);
+            }
+            throw e;
+        }
+        if (!publish(service, tunnel, config, handle)) {
             awgTurnOff(handle);
+            throw new BackendException(Reason.UNABLE_TO_START_VPN);
+        }
+        launchStatusJob();
     }
 
     private void retryStart(final Tunnel tunnel) {
@@ -477,7 +493,7 @@ public final class GoBackend implements Backend {
             } catch (final InterruptedException e) {
                 return;
             }
-            reconnect(tunnel, failedGeneration);
+            reconnect(tunnel, failedGeneration, 0);
         }, "TunnelRetry").start();
     }
 
@@ -505,7 +521,7 @@ public final class GoBackend implements Backend {
     // False if the service went away while the device was starting; nobody else knows that device then.
     private boolean publish(final VpnService service, final Tunnel tunnel, final Config config, final int handle) {
         synchronized (stateLock) {
-            if (runningService != service)
+            if (service.destroyed)
                 return false;
             currentTunnel = tunnel;
             currentConfig = config;
@@ -645,7 +661,6 @@ public final class GoBackend implements Backend {
                 throw be;
             }
             service.setOwner(this);
-            runningService = service;
 
             if (currentTunnel != null) {
                 Log.w(TAG, "Tunnel already up");
@@ -853,7 +868,8 @@ public final class GoBackend implements Backend {
      * {@link android.net.VpnService} implementation for {@link GoBackend}
      */
     public static class VpnService extends android.net.VpnService {
-        @Nullable private GoBackend owner;
+        @Nullable private volatile GoBackend owner;
+        private volatile boolean destroyed;
 
         public Builder getBuilder() {
             return new Builder();
@@ -867,8 +883,9 @@ public final class GoBackend implements Backend {
 
         @Override
         public void onDestroy() {
+            destroyed = true;
+            final GoBackend owner = this.owner;
             if (owner != null) {
-                owner.runningService = null;
                 final Tunnel tunnel = owner.dropDevice();
                 if (tunnel != null)
                     tunnel.onStateChange(State.DOWN);
