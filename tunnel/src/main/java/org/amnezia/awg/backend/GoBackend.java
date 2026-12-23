@@ -26,6 +26,7 @@ import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.crypto.KeyFormatException;
 import org.amnezia.awg.util.NonNullForAll;
 
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.Collections;
@@ -59,15 +60,23 @@ public final class GoBackend implements Backend {
     private static final long LIVENESS_STALL_MS = 20000;
     private static final long LIVENESS_MIN_TX_BYTES = 600;
     private static final int LIVENESS_MAX_RETRIES = 3;
-    private static final long[] RECOVERY_DELAYS_MS = {1000, 2000, 5000, 10000, 30000};
+    private static final long ANY_GENERATION = -1;
+    private static final long[] START_RETRY_DELAYS_MS = {1000, 2000, 5000, 10000, 30000};
     private volatile int watchdogRetries;
     private volatile int livenessRetries;
-    private int stateRequests;
+    private int startFailures;
     private final Context context;
-    @Nullable private Config currentConfig;
-    @Nullable private Tunnel currentTunnel;
-    private int currentTunnelHandle = -1;
-    @Nullable private Thread statusThread;
+    // Guards the fields below against onDestroy(), which must not wait for the lock of this object: stopService() holds that while waiting for it.
+    private final Object stateLock = new Object();
+    // Handles are reused by the native side, so only this tells one device from the next.
+    private volatile long generation;
+    // An interface without a device: traffic waits in it instead of leaving unprotected.
+    @Nullable private ParcelFileDescriptor blockedTun;
+    @Nullable private volatile VpnService runningService;
+    @Nullable private volatile Config currentConfig;
+    @Nullable private volatile Tunnel currentTunnel;
+    private volatile int currentTunnelHandle = -1;
+    @Nullable private volatile Thread statusThread;
     @Nullable private StatusCallback statusCallback;
 
     /**
@@ -243,11 +252,11 @@ public final class GoBackend implements Backend {
         stopStatusJob();
         Log.d(TAG, "Launch status job");
         final Tunnel watchedTunnel = currentTunnel;
-        final int watchedHandle = currentTunnelHandle;
+        final long watchedGeneration = generation;
         final long startedAt = System.currentTimeMillis();
         statusThread = new Thread(() -> {
-            while (!Thread.currentThread().isInterrupted()) {
-                final long lastHandshake = getLastHandshake(currentTunnel);
+            while (!Thread.currentThread().isInterrupted() && watchedGeneration == generation) {
+                final long lastHandshake = getLastHandshake(watchedTunnel);
 
                 // Check if tunnel is no longer active (race condition protection)
                 if (lastHandshake == -3L) {
@@ -259,7 +268,7 @@ public final class GoBackend implements Backend {
                 if (lastHandshake == 0L) {
                     if (System.currentTimeMillis() - startedAt >= HANDSHAKE_WATCHDOG_MS
                             && watchdogRetries < HANDSHAKE_WATCHDOG_MAX_RETRIES) {
-                        reconnectAfterStalledHandshake(watchedTunnel, watchedHandle);
+                        reconnectAfterStalledHandshake(watchedTunnel, watchedGeneration);
                         break;
                     }
                     try {
@@ -278,7 +287,7 @@ public final class GoBackend implements Backend {
                     if (statusCallback != null) {
                         statusCallback.onStatusChanged(true);
                     }
-                    monitorLiveness(watchedTunnel, watchedHandle);
+                    monitorLiveness(watchedTunnel, watchedGeneration);
                     break;
                 }
 
@@ -290,21 +299,17 @@ public final class GoBackend implements Backend {
                     break;
                 }
             }
-            // A reconnect may already have started the next job; do not drop its handle.
-            if (statusThread == Thread.currentThread()) {
-                statusThread = null;
-            }
         }, "StatusJob");
         statusThread.start();
     }
 
-    private void monitorLiveness(final Tunnel tunnel, final int handle) {
+    private void monitorLiveness(final Tunnel tunnel, final long watchedGeneration) {
         final StallDetector detector = new StallDetector(LIVENESS_STALL_MS, LIVENESS_MIN_TX_BYTES);
         boolean stalled = false;
         try {
             while (!Thread.currentThread().isInterrupted()) {
                 Thread.sleep(LIVENESS_POLL_MS);
-                if (tunnel != currentTunnel || handle != currentTunnelHandle)
+                if (watchedGeneration != generation)
                     return;
                 final Statistics stats = getStatistics(tunnel);
                 switch (detector.onSample(System.currentTimeMillis(), stats.totalRx(), stats.totalTx())) {
@@ -324,7 +329,7 @@ public final class GoBackend implements Backend {
                                 statusCallback.onStatusChanged(false);
                         }
                         if (livenessRetries < LIVENESS_MAX_RETRIES) {
-                            reconnectAfterStalledTraffic(tunnel, handle);
+                            reconnectAfterStalledTraffic(tunnel, watchedGeneration);
                             return;
                         }
                         break;
@@ -338,55 +343,88 @@ public final class GoBackend implements Backend {
     }
 
     // Must not run on the status thread: the swap interrupts it.
-    private void reconnectAfterStalledTraffic(final Tunnel tunnel, final int handle) {
+    private void reconnectAfterStalledTraffic(final Tunnel tunnel, final long watchedGeneration) {
         new Thread(() -> {
+            if (watchedGeneration != generation)
+                return;
             final int attempt = ++livenessRetries;
             Log.w(TAG, "Peer silent for " + LIVENESS_STALL_MS + " ms while sending, reconnecting (attempt "
                     + attempt + '/' + LIVENESS_MAX_RETRIES + ')');
-            reconnect(tunnel, handle);
+            reconnect(tunnel, watchedGeneration);
         }, "LivenessWatchdog").start();
     }
 
     // Must not run on the status thread: the swap interrupts it.
-    private void reconnectAfterStalledHandshake(final Tunnel tunnel, final int handle) {
+    private void reconnectAfterStalledHandshake(final Tunnel tunnel, final long watchedGeneration) {
         new Thread(() -> {
+            if (watchedGeneration != generation)
+                return;
             final int attempt = ++watchdogRetries;
             Log.w(TAG, "No handshake within " + HANDSHAKE_WATCHDOG_MS + " ms, reconnecting (attempt "
                     + attempt + '/' + HANDSHAKE_WATCHDOG_MAX_RETRIES + ')');
-            reconnect(tunnel, handle);
+            reconnect(tunnel, watchedGeneration);
         }, "HandshakeWatchdog").start();
     }
 
     /**
      * Replaces a running tunnel with a fresh one, for example after a network change. The VPN
-     * interface is handed over without a gap, so nothing leaves outside the tunnel meanwhile.
-     * Does nothing if the given tunnel is not running. May block on DNS; keep off the main thread.
+     * interface is handed over instead of being taken down, and if the new device cannot start,
+     * traffic stays blocked while it is retried. Does nothing if the given tunnel is not running.
+     * May block on DNS; keep off the main thread.
      *
-     * @throws Exception if it failed; the old tunnel then stays, or is brought back in the background.
+     * @throws Exception if it failed; the tunnel then keeps its old device or is retried in the background.
      */
     public void reconnect(final Tunnel tunnel) throws Exception {
-        final int handle;
         synchronized (this) {
             if (tunnel != currentTunnel)
                 return;
-            handle = currentTunnelHandle;
             watchdogRetries = 0;
             livenessRetries = 0;
+            startFailures = 0;
         }
-        final Exception failure = reconnect(tunnel, handle);
+        final Exception failure = reconnect(tunnel, ANY_GENERATION);
         if (failure != null)
             throw failure;
     }
 
+    // Lookups run outside the lock: a slow one must not hold up the user turning the tunnel off.
     @Nullable
-    private Exception reconnect(final Tunnel tunnel, final int handle) {
-        final Config config;
-        synchronized (this) {
-            if (tunnel != currentTunnel || handle != currentTunnelHandle || currentConfig == null)
+    private Exception reconnect(final Tunnel tunnel, final long expectedGeneration) {
+        while (true) {
+            final Config config = currentConfig;
+            if (tunnel != currentTunnel || config == null)
                 return null;
-            config = currentConfig;
+            SplitPlan plan = SplitPlan.EMPTY;
+            try {
+                refreshEndpoints(config);
+                plan = splitPlan(config);
+            } catch (final RuntimeException e) {
+                Log.e(TAG, "Lookups before reconnecting failed", e);
+            }
+            synchronized (this) {
+                if (tunnel != currentTunnel || (expectedGeneration != ANY_GENERATION && expectedGeneration != generation))
+                    return null;
+                if (config != currentConfig)
+                    continue;
+                try {
+                    replaceTunnel(tunnel, config, plan);
+                    startFailures = 0;
+                    return null;
+                } catch (final Exception e) {
+                    Log.e(TAG, "Reconnect failed", e);
+                    if (currentTunnel == tunnel) {
+                        if (currentTunnelHandle == -1)
+                            retryStart(tunnel);
+                        else
+                            launchStatusJob();
+                    }
+                    return e;
+                }
+            }
         }
-        // Outside the lock: a slow lookup must not hold up the user turning the tunnel off.
+    }
+
+    private void refreshEndpoints(final Config config) {
         final Network network = UnderlyingNetwork.find(context);
         for (final Peer peer : config.getPeers()) {
             peer.getEndpoint().ifPresent(endpoint -> endpoint.refresh(host -> {
@@ -395,78 +433,127 @@ public final class GoBackend implements Backend {
                 return network.getAllByName(host);
             }));
         }
-        synchronized (this) {
-            if (tunnel != currentTunnel || handle != currentTunnelHandle)
-                return null;
-            try {
-                replaceTunnel(tunnel, config);
-                return null;
-            } catch (final Exception e) {
-                Log.e(TAG, "Reconnect failed", e);
-                if (currentTunnel == tunnel)
-                    launchStatusJob();
-                else
-                    recover(tunnel, config);
-                return e;
-            }
-        }
     }
 
-    private void replaceTunnel(final Tunnel tunnel, final Config config) throws Exception {
+    private void replaceTunnel(final Tunnel tunnel, final Config config, final SplitPlan plan) throws Exception {
         final VpnService service = vpnService.get(0, TimeUnit.NANOSECONDS);
         final String goConfig = config.toAwgUserspaceString();
-        final int handle;
         // The system routes to the new interface from here on, so the old device can go first and free its listen port.
-        try (final ParcelFileDescriptor tun = establish(service, tunnel, config)) {
-            Log.i(TAG, "Replacing tunnel " + tunnel.getName());
-            stopStatusJob();
-            if (statusCallback != null)
-                statusCallback.onStatusChanged(false);
-            final int oldHandle = currentTunnelHandle;
+        final ParcelFileDescriptor tun = establish(service, tunnel, config, plan);
+        Log.i(TAG, "Replacing tunnel " + tunnel.getName());
+        stopStatusJob();
+        if (statusCallback != null)
+            statusCallback.onStatusChanged(false);
+        final int oldHandle;
+        synchronized (stateLock) {
+            if (currentTunnel != tunnel) {
+                closeQuietly(tun);
+                return;
+            }
+            oldHandle = currentTunnelHandle;
             currentTunnelHandle = -1;
-            awgTurnOff(oldHandle);
-            handle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
+            ++generation;
+            closeQuietly(blockedTun);
+            blockedTun = duplicate(tun);
         }
-        if (handle < 0) {
-            currentTunnel = null;
-            currentConfig = null;
-            stopService();
-            tunnel.onStateChange(State.DOWN);
-            throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, handle);
-        }
-        // The service may have been destroyed meanwhile; it reported DOWN but could not see the new handle.
-        if (currentTunnel != tunnel) {
+        awgTurnOff(oldHandle);
+        final int handle = startDevice(service, tunnel, tun.detachFd(), goConfig);
+        if (publish(service, tunnel, config, handle))
+            launchStatusJob();
+        else
             awgTurnOff(handle);
-            return;
-        }
-        currentTunnelHandle = handle;
-        service.protect(awgGetSocketV4(handle));
-        service.protect(awgGetSocketV6(handle));
-        launchStatusJob();
     }
 
-    // Gives up as soon as anyone asks for a tunnel state, so it never undoes what the user chose.
-    private void recover(final Tunnel tunnel, final Config config) {
-        final int request = stateRequests;
+    private void retryStart(final Tunnel tunnel) {
+        if (startFailures >= START_RETRY_DELAYS_MS.length) {
+            Log.e(TAG, "Giving up on tunnel " + tunnel.getName() + ", traffic stays blocked until it is turned off or the network changes");
+            return;
+        }
+        final long delay = START_RETRY_DELAYS_MS[startFailures++];
+        final long failedGeneration = generation;
         new Thread(() -> {
-            for (final long delay : RECOVERY_DELAYS_MS) {
-                try {
-                    Thread.sleep(delay);
-                } catch (final InterruptedException e) {
-                    return;
-                }
-                synchronized (this) {
-                    if (request != stateRequests || currentTunnel != null)
-                        return;
-                    try {
-                        setStateInternal(tunnel, config, State.UP);
-                        return;
-                    } catch (final Exception e) {
-                        Log.e(TAG, "Could not bring the tunnel back", e);
-                    }
-                }
+            try {
+                Thread.sleep(delay);
+            } catch (final InterruptedException e) {
+                return;
             }
-        }, "TunnelRecovery").start();
+            reconnect(tunnel, failedGeneration);
+        }, "TunnelRetry").start();
+    }
+
+    private static int startDevice(final VpnService service, final Tunnel tunnel, final int tunFd, final String goConfig)
+            throws BackendException {
+        final int peers = goConfig.indexOf("\npublic_key=") + 1;
+        final int handle = awgTurnOn(tunnel.getName(), tunFd, peers == 0 ? goConfig : goConfig.substring(0, peers));
+        if (handle < 0)
+            throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, handle);
+        // Peers come after protect(): adding one sends the first handshake, which would otherwise enter the tunnel itself.
+        for (final int socket : new int[]{awgGetSocketV4(handle), awgGetSocketV6(handle)}) {
+            if (socket >= 0 && !service.protect(socket))
+                Log.w(TAG, "Could not protect a tunnel socket");
+        }
+        if (peers != 0) {
+            final int result = awgSetConfig(handle, goConfig.substring(peers));
+            if (result < 0) {
+                awgTurnOff(handle);
+                throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, result);
+            }
+        }
+        return handle;
+    }
+
+    // False if the service went away while the device was starting; nobody else knows that device then.
+    private boolean publish(final VpnService service, final Tunnel tunnel, final Config config, final int handle) {
+        synchronized (stateLock) {
+            if (runningService != service)
+                return false;
+            currentTunnel = tunnel;
+            currentConfig = config;
+            currentTunnelHandle = handle;
+            ++generation;
+            closeQuietly(blockedTun);
+            blockedTun = null;
+            return true;
+        }
+    }
+
+    // Returns the tunnel that was running, or null.
+    @Nullable
+    private Tunnel dropDevice() {
+        final Tunnel tunnel;
+        final int handle;
+        synchronized (stateLock) {
+            tunnel = currentTunnel;
+            handle = currentTunnelHandle;
+            currentTunnel = null;
+            currentTunnelHandle = -1;
+            currentConfig = null;
+            ++generation;
+            closeQuietly(blockedTun);
+            blockedTun = null;
+        }
+        if (handle != -1)
+            awgTurnOff(handle);
+        return tunnel;
+    }
+
+    @Nullable
+    private static ParcelFileDescriptor duplicate(final ParcelFileDescriptor descriptor) {
+        try {
+            return descriptor.dup();
+        } catch (final IOException e) {
+            Log.w(TAG, "Could not keep a spare descriptor", e);
+            return null;
+        }
+    }
+
+    private static void closeQuietly(@Nullable final ParcelFileDescriptor descriptor) {
+        if (descriptor == null)
+            return;
+        try {
+            descriptor.close();
+        } catch (final IOException ignored) {
+        }
     }
 
     /**
@@ -501,9 +588,9 @@ public final class GoBackend implements Backend {
      */
     @Override
     public synchronized State setState(final Tunnel tunnel, State state, @Nullable final Config config) throws Exception {
-        ++stateRequests;
         watchdogRetries = 0;
         livenessRetries = 0;
+        startFailures = 0;
         final State originalState = getState(tunnel);
 
         if (state == State.TOGGLE)
@@ -523,7 +610,6 @@ public final class GoBackend implements Backend {
                         setStateInternal(originalTunnel, originalConfig, State.UP);
                     } catch (final Exception restoreFailure) {
                         e.addSuppressed(restoreFailure);
-                        recover(originalTunnel, originalConfig);
                     }
                 }
                 throw e;
@@ -559,8 +645,9 @@ public final class GoBackend implements Backend {
                 throw be;
             }
             service.setOwner(this);
+            runningService = service;
 
-            if (currentTunnelHandle != -1) {
+            if (currentTunnel != null) {
                 Log.w(TAG, "Tunnel already up");
                 return;
             }
@@ -587,42 +674,29 @@ public final class GoBackend implements Backend {
             // Build config
             final String goConfig = config.toAwgUserspaceString();
 
-            try (final ParcelFileDescriptor tun = establish(service, tunnel, config)) {
-                Log.d(TAG, "Go backend " + awgVersion());
-                currentTunnelHandle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
+            final ParcelFileDescriptor tun = establish(service, tunnel, config, splitPlan(config));
+            Log.d(TAG, "Go backend " + awgVersion());
+            final int handle = startDevice(service, tunnel, tun.detachFd(), goConfig);
+            if (!publish(service, tunnel, config, handle)) {
+                awgTurnOff(handle);
+                throw new BackendException(Reason.UNABLE_TO_START_VPN);
             }
-            if (currentTunnelHandle < 0)
-                throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, currentTunnelHandle);
-
-            currentTunnel = tunnel;
-            currentConfig = config;
-
-            service.protect(awgGetSocketV4(currentTunnelHandle));
-            service.protect(awgGetSocketV6(currentTunnelHandle));
 
             launchStatusJob();
         } else {
-            if (currentTunnelHandle == -1) {
+            if (currentTunnel == null) {
                 Log.w(TAG, "Tunnel already down");
                 return;
             }
             stopStatusJob();
-            int handleToClose = currentTunnelHandle;
-            currentTunnel = null;
-            currentTunnelHandle = -1;
-            currentConfig = null;
-            awgTurnOff(handleToClose);
+            dropDevice();
             stopService();
         }
 
         tunnel.onStateChange(state);
     }
 
-    private ParcelFileDescriptor establish(final VpnService service, final Tunnel tunnel, final Config config) throws Exception {
-        // Create the vpn tunnel with android API
-        final VpnService.Builder builder = service.getBuilder();
-        builder.setSession(tunnel.getName());
-
+    private static SplitPlan splitPlan(final Config config) {
         SplitPlan plan = SplitPlan.EMPTY;
         final SplitTunnelProvider provider = splitTunnelProvider;
         if (provider != null) {
@@ -632,7 +706,16 @@ public final class GoBackend implements Backend {
                 Log.e(TAG, "Split tunnel provider failed", e);
             }
         }
-        plan = plan.merge(config.getInterface().getExcludedApplications(), config.getInterface().getIncludedApplications());
+        return plan;
+    }
+
+    private static ParcelFileDescriptor establish(final VpnService service, final Tunnel tunnel, final Config config,
+                                                  final SplitPlan splitPlan) throws Exception {
+        // Create the vpn tunnel with android API
+        final VpnService.Builder builder = service.getBuilder();
+        builder.setSession(tunnel.getName());
+
+        final SplitPlan plan = splitPlan.merge(config.getInterface().getExcludedApplications(), config.getInterface().getIncludedApplications());
 
         for (final String app : plan.getIncludedApps()) {
             try {
@@ -724,7 +807,7 @@ public final class GoBackend implements Backend {
             Log.w(TAG, "VpnService did not stop within " + SERVICE_STOP_TIMEOUT_MS + " ms");
     }
 
-    // Called on the backend thread right before establish(); may block briefly.
+    // Called off the main thread before establish(); may block briefly.
     public interface SplitTunnelProvider {
         SplitPlan getPlan(Config config);
     }
@@ -785,15 +868,10 @@ public final class GoBackend implements Backend {
         @Override
         public void onDestroy() {
             if (owner != null) {
-                final Tunnel tunnel = owner.currentTunnel;
-                if (tunnel != null) {
-                    if (owner.currentTunnelHandle != -1)
-                        awgTurnOff(owner.currentTunnelHandle);
-                    owner.currentTunnel = null;
-                    owner.currentTunnelHandle = -1;
-                    owner.currentConfig = null;
+                owner.runningService = null;
+                final Tunnel tunnel = owner.dropDevice();
+                if (tunnel != null)
                     tunnel.onStateChange(State.DOWN);
-                }
             }
             vpnService = vpnService.newIncompleteFuture();
             super.onDestroy();

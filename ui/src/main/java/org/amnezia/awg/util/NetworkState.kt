@@ -23,6 +23,7 @@ import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
+import org.amnezia.awg.backend.UnderlyingNetwork
 import kotlinx.coroutines.delay
 
 private const val TAG = "AmneziaWG/NetworkState"
@@ -65,6 +66,7 @@ class NetworkState(
                 val networkType = getNetworkType(networkCapabilities)
                 val isValidated = networkCapabilities.hasCapability(NET_CAPABILITY_VALIDATED)
                 Log.d(TAG, "onCapabilitiesChanged: network=$network, type=$networkType, validated=$isValidated")
+                UnderlyingNetwork.setPreferred(network)
                 tracker.onCapabilities(network, networkType, isValidated)?.let { (oldType, newType) ->
                     Log.d(TAG, "Network changed: $oldType -> $newType")
                     handler.post { onNetworkChange(oldType, newType) }
@@ -82,6 +84,7 @@ class NetworkState(
             override fun onLost(network: Network) {
                 Log.d(TAG, "onLost: $network")
                 tracker.onLost(network)?.let { oldType ->
+                    UnderlyingNetwork.setPreferred(null)
                     Log.d(TAG, "Network lost: $oldType -> NONE")
                     handler.post { onNetworkChange(oldType, NetworkType.NONE) }
                 }
@@ -160,6 +163,7 @@ class NetworkState(
 
         isListenerBound = false
         tracker.reset()
+        UnderlyingNetwork.setPreferred(null)
     }
 
     fun getCurrentNetworkType(): NetworkType = tracker.type

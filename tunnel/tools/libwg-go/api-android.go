@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
@@ -50,7 +51,17 @@ type TunnelHandle struct {
 	uapi   net.Listener
 }
 
-var tunnelHandles map[int32]TunnelHandle
+var (
+	tunnelHandles     map[int32]TunnelHandle
+	tunnelHandlesLock sync.RWMutex
+)
+
+func findTunnel(tunnelHandle int32) (TunnelHandle, bool) {
+	tunnelHandlesLock.RLock()
+	defer tunnelHandlesLock.RUnlock()
+	handle, ok := tunnelHandles[tunnelHandle]
+	return handle, ok
+}
 
 func init() {
 	tunnelHandles = make(map[int32]TunnelHandle)
@@ -92,7 +103,7 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string) int32 {
 
 	err = device.IpcSet(settings)
 	if err != nil {
-		unix.Close(int(tunFd))
+		device.Close()
 		logger.Errorf("IpcSet: %v", err)
 		return -1
 	}
@@ -124,12 +135,16 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string) int32 {
 	err = device.Up()
 	if err != nil {
 		logger.Errorf("Unable to bring up device: %v", err)
-		uapiFile.Close()
+		if uapi != nil {
+			uapi.Close()
+		}
 		device.Close()
 		return -1
 	}
 	logger.Verbosef("Device started")
 
+	tunnelHandlesLock.Lock()
+	defer tunnelHandlesLock.Unlock()
 	var i int32
 	for i = 0; i < math.MaxInt32; i++ {
 		if _, exists := tunnelHandles[i]; !exists {
@@ -138,7 +153,9 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string) int32 {
 	}
 	if i == math.MaxInt32 {
 		logger.Errorf("Unable to find empty handle")
-		uapiFile.Close()
+		if uapi != nil {
+			uapi.Close()
+		}
 		device.Close()
 		return -1
 	}
@@ -146,13 +163,28 @@ func awgTurnOn(interfaceName string, tunFd int32, settings string) int32 {
 	return i
 }
 
+//export awgSetConfig
+func awgSetConfig(tunnelHandle int32, settings string) int32 {
+	handle, ok := findTunnel(tunnelHandle)
+	if !ok {
+		return -1
+	}
+	// Go must not keep the C string behind settings after this call returns.
+	if err := handle.device.IpcSet(strings.Clone(settings)); err != nil {
+		return -1
+	}
+	return 0
+}
+
 //export awgTurnOff
 func awgTurnOff(tunnelHandle int32) {
+	tunnelHandlesLock.Lock()
 	handle, ok := tunnelHandles[tunnelHandle]
+	delete(tunnelHandles, tunnelHandle)
+	tunnelHandlesLock.Unlock()
 	if !ok {
 		return
 	}
-	delete(tunnelHandles, tunnelHandle)
 	if handle.uapi != nil {
 		handle.uapi.Close()
 	}
@@ -161,7 +193,7 @@ func awgTurnOff(tunnelHandle int32) {
 
 //export awgGetSocketV4
 func awgGetSocketV4(tunnelHandle int32) int32 {
-	handle, ok := tunnelHandles[tunnelHandle]
+	handle, ok := findTunnel(tunnelHandle)
 	if !ok {
 		return -1
 	}
@@ -178,7 +210,7 @@ func awgGetSocketV4(tunnelHandle int32) int32 {
 
 //export awgGetSocketV6
 func awgGetSocketV6(tunnelHandle int32) int32 {
-	handle, ok := tunnelHandles[tunnelHandle]
+	handle, ok := findTunnel(tunnelHandle)
 	if !ok {
 		return -1
 	}
@@ -195,7 +227,7 @@ func awgGetSocketV6(tunnelHandle int32) int32 {
 
 //export awgGetConfig
 func awgGetConfig(tunnelHandle int32) *C.char {
-	handle, ok := tunnelHandles[tunnelHandle]
+	handle, ok := findTunnel(tunnelHandle)
 	if !ok {
 		return nil
 	}

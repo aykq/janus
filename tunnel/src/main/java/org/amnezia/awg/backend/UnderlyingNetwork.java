@@ -18,7 +18,16 @@ import androidx.annotation.Nullable;
  */
 @NonNullForAll
 public final class UnderlyingNetwork {
+    @Nullable private static volatile Network preferred;
+
     private UnderlyingNetwork() {
+    }
+
+    /**
+     * Sets the network the system reported as the best one; the others may be on their way out.
+     */
+    public static void setPreferred(@Nullable final Network network) {
+        preferred = network;
     }
 
     @SuppressLint("MissingPermission")
@@ -27,6 +36,9 @@ public final class UnderlyingNetwork {
         final ConnectivityManager manager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (manager == null)
             return null;
+        final Network reported = preferred;
+        if (reported != null && manager.getNetworkCapabilities(reported) != null)
+            return reported;
         Network best = null;
         int bestScore = -1;
         for (final Network network : manager.getAllNetworks()) {
