@@ -7,10 +7,12 @@ package org.amnezia.awg.split
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.Network
 import android.util.Log
 import kotlinx.coroutines.runBlocking
 import org.amnezia.awg.backend.GoBackend
 import org.amnezia.awg.backend.SplitPlan
+import org.amnezia.awg.backend.UnderlyingNetwork
 import org.amnezia.awg.config.Config
 import java.net.InetAddress
 import java.util.concurrent.Callable
@@ -73,20 +75,22 @@ class SplitRouteProvider(private val context: Context) : GoBackend.SplitTunnelPr
 
     private fun resolveAll(hosts: Collection<String>, dohUrl: String): Map<String, List<String>> {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(LOOKUP_BUDGET_MS)
-        val futures = hosts.associateWith { host -> executor.submit(Callable { lookup(host, dohUrl) }) }
+        // A reconnect runs while the old, possibly dead tunnel is still up.
+        val network = UnderlyingNetwork.find(context)
+        val futures = hosts.associateWith { host -> executor.submit(Callable { lookup(host, dohUrl, network) }) }
         val fresh = futures.mapValues { (host, future) -> await(host, future, deadline) }
         return runBlocking { SplitStore.mergeCache(fresh) }
     }
 
-    private fun lookup(host: String, dohUrl: String): List<String> {
+    private fun lookup(host: String, dohUrl: String, network: Network?): List<String> {
         val addresses = LinkedHashSet<InetAddress>()
         try {
-            addresses += DohResolver.resolve(dohUrl, host)
+            addresses += DohResolver.resolve(dohUrl, host, network)
         } catch (e: Exception) {
             Log.w(TAG, "DoH lookup failed for $host: ${e.message}")
         }
         try {
-            addresses += InetAddress.getAllByName(host)
+            addresses += network?.getAllByName(host) ?: InetAddress.getAllByName(host)
         } catch (e: Exception) {
             Log.w(TAG, "System lookup failed for $host: ${e.message}")
         }

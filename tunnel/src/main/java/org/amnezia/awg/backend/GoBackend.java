@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.IpPrefix;
+import android.net.Network;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.system.OsConstants;
@@ -26,6 +27,7 @@ import org.amnezia.awg.crypto.KeyFormatException;
 import org.amnezia.awg.util.NonNullForAll;
 
 import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -57,8 +59,10 @@ public final class GoBackend implements Backend {
     private static final long LIVENESS_STALL_MS = 20000;
     private static final long LIVENESS_MIN_TX_BYTES = 600;
     private static final int LIVENESS_MAX_RETRIES = 3;
+    private static final long[] RECOVERY_DELAYS_MS = {1000, 2000, 5000, 10000, 30000};
     private volatile int watchdogRetries;
     private volatile int livenessRetries;
+    private int stateRequests;
     private final Context context;
     @Nullable private Config currentConfig;
     @Nullable private Tunnel currentTunnel;
@@ -333,44 +337,136 @@ public final class GoBackend implements Backend {
         }
     }
 
-    // Must not run on the status thread: DOWN interrupts it and the service-stop wait would throw.
+    // Must not run on the status thread: the swap interrupts it.
     private void reconnectAfterStalledTraffic(final Tunnel tunnel, final int handle) {
         new Thread(() -> {
-            synchronized (this) {
-                if (tunnel != currentTunnel || handle != currentTunnelHandle || currentConfig == null)
-                    return;
-                final Config config = currentConfig;
-                ++livenessRetries;
-                Log.w(TAG, "Peer silent for " + LIVENESS_STALL_MS + " ms while sending, reconnecting (attempt "
-                        + livenessRetries + '/' + LIVENESS_MAX_RETRIES + ')');
-                try {
-                    setStateInternal(tunnel, null, State.DOWN);
-                    setStateInternal(tunnel, config, State.UP);
-                } catch (final Exception e) {
-                    Log.e(TAG, "Liveness reconnect failed", e);
-                }
-            }
+            final int attempt = ++livenessRetries;
+            Log.w(TAG, "Peer silent for " + LIVENESS_STALL_MS + " ms while sending, reconnecting (attempt "
+                    + attempt + '/' + LIVENESS_MAX_RETRIES + ')');
+            reconnect(tunnel, handle);
         }, "LivenessWatchdog").start();
     }
 
-    // Must not run on the status thread: DOWN interrupts it and the service-stop wait would throw.
+    // Must not run on the status thread: the swap interrupts it.
     private void reconnectAfterStalledHandshake(final Tunnel tunnel, final int handle) {
         new Thread(() -> {
-            synchronized (this) {
-                if (tunnel != currentTunnel || handle != currentTunnelHandle || currentConfig == null)
-                    return;
-                final Config config = currentConfig;
-                ++watchdogRetries;
-                Log.w(TAG, "No handshake within " + HANDSHAKE_WATCHDOG_MS + " ms, reconnecting (attempt "
-                        + watchdogRetries + '/' + HANDSHAKE_WATCHDOG_MAX_RETRIES + ')');
+            final int attempt = ++watchdogRetries;
+            Log.w(TAG, "No handshake within " + HANDSHAKE_WATCHDOG_MS + " ms, reconnecting (attempt "
+                    + attempt + '/' + HANDSHAKE_WATCHDOG_MAX_RETRIES + ')');
+            reconnect(tunnel, handle);
+        }, "HandshakeWatchdog").start();
+    }
+
+    /**
+     * Replaces a running tunnel with a fresh one, for example after a network change. The VPN
+     * interface is handed over without a gap, so nothing leaves outside the tunnel meanwhile.
+     * Does nothing if the given tunnel is not running. May block on DNS; keep off the main thread.
+     *
+     * @throws Exception if it failed; the old tunnel then stays, or is brought back in the background.
+     */
+    public void reconnect(final Tunnel tunnel) throws Exception {
+        final int handle;
+        synchronized (this) {
+            if (tunnel != currentTunnel)
+                return;
+            handle = currentTunnelHandle;
+            watchdogRetries = 0;
+            livenessRetries = 0;
+        }
+        final Exception failure = reconnect(tunnel, handle);
+        if (failure != null)
+            throw failure;
+    }
+
+    @Nullable
+    private Exception reconnect(final Tunnel tunnel, final int handle) {
+        final Config config;
+        synchronized (this) {
+            if (tunnel != currentTunnel || handle != currentTunnelHandle || currentConfig == null)
+                return null;
+            config = currentConfig;
+        }
+        // Outside the lock: a slow lookup must not hold up the user turning the tunnel off.
+        final Network network = UnderlyingNetwork.find(context);
+        for (final Peer peer : config.getPeers()) {
+            peer.getEndpoint().ifPresent(endpoint -> endpoint.refresh(host -> {
+                if (network == null)
+                    throw new UnknownHostException(host);
+                return network.getAllByName(host);
+            }));
+        }
+        synchronized (this) {
+            if (tunnel != currentTunnel || handle != currentTunnelHandle)
+                return null;
+            try {
+                replaceTunnel(tunnel, config);
+                return null;
+            } catch (final Exception e) {
+                Log.e(TAG, "Reconnect failed", e);
+                if (currentTunnel == tunnel)
+                    launchStatusJob();
+                else
+                    recover(tunnel, config);
+                return e;
+            }
+        }
+    }
+
+    private void replaceTunnel(final Tunnel tunnel, final Config config) throws Exception {
+        final VpnService service = vpnService.get(0, TimeUnit.NANOSECONDS);
+        final String goConfig = config.toAwgUserspaceString();
+        final int handle;
+        // The system routes to the new interface from here on, so the old device can go first and free its listen port.
+        try (final ParcelFileDescriptor tun = establish(service, tunnel, config)) {
+            Log.i(TAG, "Replacing tunnel " + tunnel.getName());
+            stopStatusJob();
+            if (statusCallback != null)
+                statusCallback.onStatusChanged(false);
+            final int oldHandle = currentTunnelHandle;
+            currentTunnelHandle = -1;
+            awgTurnOff(oldHandle);
+            handle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
+        }
+        if (handle < 0) {
+            currentTunnel = null;
+            currentConfig = null;
+            stopService();
+            tunnel.onStateChange(State.DOWN);
+            throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, handle);
+        }
+        // The service may have been destroyed meanwhile; it reported DOWN but could not see the new handle.
+        if (currentTunnel != tunnel) {
+            awgTurnOff(handle);
+            return;
+        }
+        currentTunnelHandle = handle;
+        service.protect(awgGetSocketV4(handle));
+        service.protect(awgGetSocketV6(handle));
+        launchStatusJob();
+    }
+
+    // Gives up as soon as anyone asks for a tunnel state, so it never undoes what the user chose.
+    private void recover(final Tunnel tunnel, final Config config) {
+        final int request = stateRequests;
+        new Thread(() -> {
+            for (final long delay : RECOVERY_DELAYS_MS) {
                 try {
-                    setStateInternal(tunnel, null, State.DOWN);
-                    setStateInternal(tunnel, config, State.UP);
-                } catch (final Exception e) {
-                    Log.e(TAG, "Watchdog reconnect failed", e);
+                    Thread.sleep(delay);
+                } catch (final InterruptedException e) {
+                    return;
+                }
+                synchronized (this) {
+                    if (request != stateRequests || currentTunnel != null)
+                        return;
+                    try {
+                        setStateInternal(tunnel, config, State.UP);
+                        return;
+                    } catch (final Exception e) {
+                        Log.e(TAG, "Could not bring the tunnel back", e);
+                    }
                 }
             }
-        }, "HandshakeWatchdog").start();
+        }, "TunnelRecovery").start();
     }
 
     /**
@@ -405,6 +501,7 @@ public final class GoBackend implements Backend {
      */
     @Override
     public synchronized State setState(final Tunnel tunnel, State state, @Nullable final Config config) throws Exception {
+        ++stateRequests;
         watchdogRetries = 0;
         livenessRetries = 0;
         final State originalState = getState(tunnel);
@@ -421,8 +518,14 @@ public final class GoBackend implements Backend {
             try {
                 setStateInternal(tunnel, config, state);
             } catch (final Exception e) {
-                if (originalTunnel != null)
-                    setStateInternal(originalTunnel, originalConfig, State.UP);
+                if (originalTunnel != null) {
+                    try {
+                        setStateInternal(originalTunnel, originalConfig, State.UP);
+                    } catch (final Exception restoreFailure) {
+                        e.addSuppressed(restoreFailure);
+                        recover(originalTunnel, originalConfig);
+                    }
+                }
                 throw e;
             }
         } else if (state == State.DOWN && tunnel == currentTunnel) {
@@ -484,95 +587,7 @@ public final class GoBackend implements Backend {
             // Build config
             final String goConfig = config.toAwgUserspaceString();
 
-            // Create the vpn tunnel with android API
-            final VpnService.Builder builder = service.getBuilder();
-            builder.setSession(tunnel.getName());
-
-            SplitPlan plan = SplitPlan.EMPTY;
-            final SplitTunnelProvider provider = splitTunnelProvider;
-            if (provider != null) {
-                try {
-                    plan = provider.getPlan(config);
-                } catch (final Exception e) {
-                    Log.e(TAG, "Split tunnel provider failed", e);
-                }
-            }
-            plan = plan.merge(config.getInterface().getExcludedApplications(), config.getInterface().getIncludedApplications());
-
-            for (final String app : plan.getIncludedApps()) {
-                try {
-                    builder.addAllowedApplication(app);
-                } catch (final PackageManager.NameNotFoundException e) {
-                    Log.w(TAG, "Skipping unknown included app " + app);
-                }
-            }
-            for (final String app : plan.getExcludedApps()) {
-                try {
-                    builder.addDisallowedApplication(app);
-                } catch (final PackageManager.NameNotFoundException e) {
-                    Log.w(TAG, "Skipping unknown excluded app " + app);
-                }
-            }
-
-            for (final InetNetwork addr : config.getInterface().getAddresses())
-                builder.addAddress(addr.getAddress(), addr.getMask());
-
-            for (final InetAddress addr : config.getInterface().getDnsServers())
-                builder.addDnsServer(addr.getHostAddress());
-
-            for (final String dnsSearchDomain : config.getInterface().getDnsSearchDomains())
-                builder.addSearchDomain(dnsSearchDomain);
-
-            boolean sawDefaultRoute = false;
-            final java.util.List<String> includedRoutes = plan.getIncludedRoutes();
-            if (includedRoutes != null) {
-                for (final String route : includedRoutes) {
-                    try {
-                        final InetNetwork net = InetNetwork.parse(route);
-                        builder.addRoute(net.getAddress(), net.getMask());
-                    } catch (final Exception e) {
-                        Log.w(TAG, "Skipping invalid included route " + route, e);
-                    }
-                }
-                Log.i(TAG, "Included " + includedRoutes.size() + " route(s) in tunnel");
-            } else {
-                for (final Peer peer : config.getPeers()) {
-                    for (final InetNetwork addr : peer.getAllowedIps()) {
-                        if (addr.getMask() == 0)
-                            sawDefaultRoute = true;
-                        builder.addRoute(addr.getAddress(), addr.getMask());
-                    }
-                }
-                if (sawDefaultRoute && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    for (final String route : plan.getExcludedRoutes()) {
-                        try {
-                            final InetNetwork net = InetNetwork.parse(route);
-                            builder.excludeRoute(new IpPrefix(net.getAddress(), net.getMask()));
-                        } catch (final Exception e) {
-                            Log.w(TAG, "Skipping invalid excluded route " + route, e);
-                        }
-                    }
-                    Log.i(TAG, "Excluded " + plan.getExcludedRoutes().size() + " route(s) from tunnel");
-                }
-            }
-
-            // "Kill-switch" semantics
-            if (!(sawDefaultRoute && config.getPeers().size() == 1)) {
-                builder.allowFamily(OsConstants.AF_INET);
-                builder.allowFamily(OsConstants.AF_INET6);
-            }
-
-            builder.setMtu(config.getInterface().getMtu().orElse(1280));
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                builder.setMetered(false);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
-                service.setUnderlyingNetworks(null);
-
-            builder.setBlocking(true);
-            try (final ParcelFileDescriptor tun = builder.establish()) {
-                if (tun == null)
-                    throw new BackendException(Reason.TUN_CREATION_ERROR);
+            try (final ParcelFileDescriptor tun = establish(service, tunnel, config)) {
                 Log.d(TAG, "Go backend " + awgVersion());
                 currentTunnelHandle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
             }
@@ -597,19 +612,116 @@ public final class GoBackend implements Backend {
             currentTunnelHandle = -1;
             currentConfig = null;
             awgTurnOff(handleToClose);
-            final GhettoCompletableFuture<VpnService> stopping = vpnService;
-            try {
-                stopping.get(0, TimeUnit.NANOSECONDS).stopSelf();
-            } catch (final TimeoutException ignored) { }
-            // A quick UP must not reuse the dying service: its protect() no longer keeps the handshake out of the tunnel.
-            final long deadline = System.currentTimeMillis() + SERVICE_STOP_TIMEOUT_MS;
-            while (vpnService == stopping && stopping.isDone() && System.currentTimeMillis() < deadline)
-                Thread.sleep(20);
-            if (vpnService == stopping && stopping.isDone())
-                Log.w(TAG, "VpnService did not stop within " + SERVICE_STOP_TIMEOUT_MS + " ms");
+            stopService();
         }
 
         tunnel.onStateChange(state);
+    }
+
+    private ParcelFileDescriptor establish(final VpnService service, final Tunnel tunnel, final Config config) throws Exception {
+        // Create the vpn tunnel with android API
+        final VpnService.Builder builder = service.getBuilder();
+        builder.setSession(tunnel.getName());
+
+        SplitPlan plan = SplitPlan.EMPTY;
+        final SplitTunnelProvider provider = splitTunnelProvider;
+        if (provider != null) {
+            try {
+                plan = provider.getPlan(config);
+            } catch (final Exception e) {
+                Log.e(TAG, "Split tunnel provider failed", e);
+            }
+        }
+        plan = plan.merge(config.getInterface().getExcludedApplications(), config.getInterface().getIncludedApplications());
+
+        for (final String app : plan.getIncludedApps()) {
+            try {
+                builder.addAllowedApplication(app);
+            } catch (final PackageManager.NameNotFoundException e) {
+                Log.w(TAG, "Skipping unknown included app " + app);
+            }
+        }
+        for (final String app : plan.getExcludedApps()) {
+            try {
+                builder.addDisallowedApplication(app);
+            } catch (final PackageManager.NameNotFoundException e) {
+                Log.w(TAG, "Skipping unknown excluded app " + app);
+            }
+        }
+
+        for (final InetNetwork addr : config.getInterface().getAddresses())
+            builder.addAddress(addr.getAddress(), addr.getMask());
+
+        for (final InetAddress addr : config.getInterface().getDnsServers())
+            builder.addDnsServer(addr.getHostAddress());
+
+        for (final String dnsSearchDomain : config.getInterface().getDnsSearchDomains())
+            builder.addSearchDomain(dnsSearchDomain);
+
+        boolean sawDefaultRoute = false;
+        final java.util.List<String> includedRoutes = plan.getIncludedRoutes();
+        if (includedRoutes != null) {
+            for (final String route : includedRoutes) {
+                try {
+                    final InetNetwork net = InetNetwork.parse(route);
+                    builder.addRoute(net.getAddress(), net.getMask());
+                } catch (final Exception e) {
+                    Log.w(TAG, "Skipping invalid included route " + route, e);
+                }
+            }
+            Log.i(TAG, "Included " + includedRoutes.size() + " route(s) in tunnel");
+        } else {
+            for (final Peer peer : config.getPeers()) {
+                for (final InetNetwork addr : peer.getAllowedIps()) {
+                    if (addr.getMask() == 0)
+                        sawDefaultRoute = true;
+                    builder.addRoute(addr.getAddress(), addr.getMask());
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                for (final String route : plan.getExcludedRoutes()) {
+                    try {
+                        final InetNetwork net = InetNetwork.parse(route);
+                        builder.excludeRoute(new IpPrefix(net.getAddress(), net.getMask()));
+                    } catch (final Exception e) {
+                        Log.w(TAG, "Skipping invalid excluded route " + route, e);
+                    }
+                }
+                Log.i(TAG, "Excluded " + plan.getExcludedRoutes().size() + " route(s) from tunnel");
+            }
+        }
+
+        // "Kill-switch" semantics
+        if (!(sawDefaultRoute && config.getPeers().size() == 1)) {
+            builder.allowFamily(OsConstants.AF_INET);
+            builder.allowFamily(OsConstants.AF_INET6);
+        }
+
+        builder.setMtu(config.getInterface().getMtu().orElse(1280));
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            builder.setMetered(false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+            service.setUnderlyingNetworks(null);
+
+        builder.setBlocking(true);
+        final ParcelFileDescriptor tun = builder.establish();
+        if (tun == null)
+            throw new BackendException(Reason.TUN_CREATION_ERROR);
+        return tun;
+    }
+
+    private void stopService() throws ExecutionException, InterruptedException {
+        final GhettoCompletableFuture<VpnService> stopping = vpnService;
+        try {
+            stopping.get(0, TimeUnit.NANOSECONDS).stopSelf();
+        } catch (final TimeoutException ignored) { }
+        // A quick UP must not reuse the dying service: its protect() no longer keeps the handshake out of the tunnel.
+        final long deadline = System.currentTimeMillis() + SERVICE_STOP_TIMEOUT_MS;
+        while (vpnService == stopping && stopping.isDone() && System.currentTimeMillis() < deadline)
+            Thread.sleep(20);
+        if (vpnService == stopping && stopping.isDone())
+            Log.w(TAG, "VpnService did not stop within " + SERVICE_STOP_TIMEOUT_MS + " ms");
     }
 
     // Called on the backend thread right before establish(); may block briefly.

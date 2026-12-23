@@ -36,9 +36,7 @@ class NetworkState(
     private val context: Context,
     private val onNetworkChange: (NetworkType, NetworkType) -> Unit
 ) {
-    private var currentNetwork: Network? = null
-    private var currentNetworkType: NetworkType = NetworkType.NONE
-    private var validated: Boolean = false
+    private val tracker = NetworkTracker<Network>()
     private var isListenerBound = false
 
     private val handler: Handler by lazy {
@@ -67,43 +65,9 @@ class NetworkState(
                 val networkType = getNetworkType(networkCapabilities)
                 val isValidated = networkCapabilities.hasCapability(NET_CAPABILITY_VALIDATED)
                 Log.d(TAG, "onCapabilitiesChanged: network=$network, type=$networkType, validated=$isValidated")
-                checkNetworkState(network, networkCapabilities)
-            }
-
-            private fun checkNetworkState(network: Network, networkCapabilities: NetworkCapabilities) {
-                val newNetworkType = getNetworkType(networkCapabilities)
-                val isValidated = networkCapabilities.hasCapability(NET_CAPABILITY_VALIDATED)
-
-                if (currentNetwork == null) {
-                    // First network connection
-                    currentNetwork = network
-                    currentNetworkType = newNetworkType
-                    validated = isValidated
-                    Log.d(TAG, "Initial network: $newNetworkType, validated: $validated")
-                } else {
-                    if (currentNetwork != network || currentNetworkType != newNetworkType) {
-                        // Network changed (e.g., WiFi to Cellular or vice versa)
-                        val oldNetworkType = currentNetworkType
-                        currentNetwork = network
-                        currentNetworkType = newNetworkType
-                        validated = false
-
-                        Log.d(TAG, "Network changed: $oldNetworkType -> $newNetworkType")
-
-                        if (isValidated) {
-                            validated = true
-                            handler.post {
-                                onNetworkChange(oldNetworkType, newNetworkType)
-                            }
-                        }
-                    } else if (!validated && isValidated) {
-                        // Same network became validated
-                        validated = true
-                        Log.d(TAG, "Network validated: $newNetworkType")
-                        handler.post {
-                            onNetworkChange(currentNetworkType, newNetworkType)
-                        }
-                    }
+                tracker.onCapabilities(network, networkType, isValidated)?.let { (oldType, newType) ->
+                    Log.d(TAG, "Network changed: $oldType -> $newType")
+                    handler.post { onNetworkChange(oldType, newType) }
                 }
             }
 
@@ -116,16 +80,10 @@ class NetworkState(
             }
 
             override fun onLost(network: Network) {
-                Log.d(TAG, "onLost: $network, currentNetwork: $currentNetwork")
-                if (currentNetwork == network) {
-                    val oldType = currentNetworkType
-                    currentNetwork = null
-                    currentNetworkType = NetworkType.NONE
-                    validated = false
+                Log.d(TAG, "onLost: $network")
+                tracker.onLost(network)?.let { oldType ->
                     Log.d(TAG, "Network lost: $oldType -> NONE")
-                    handler.post {
-                        onNetworkChange(oldType, NetworkType.NONE)
-                    }
+                    handler.post { onNetworkChange(oldType, NetworkType.NONE) }
                 }
             }
         }
@@ -201,13 +159,11 @@ class NetworkState(
         }
 
         isListenerBound = false
-        currentNetwork = null
-        currentNetworkType = NetworkType.NONE
-        validated = false
+        tracker.reset()
     }
 
-    fun getCurrentNetworkType(): NetworkType = currentNetworkType
+    fun getCurrentNetworkType(): NetworkType = tracker.type
 
-    fun isConnected(): Boolean = validated && currentNetworkType != NetworkType.NONE
+    fun isConnected(): Boolean = tracker.validated && tracker.type != NetworkType.NONE
 }
 
