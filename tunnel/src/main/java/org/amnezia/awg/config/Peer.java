@@ -295,6 +295,12 @@ public final class Peer {
             if (trimmed.isEmpty() || trimmed.equalsIgnoreCase("off")) {
                 this.persistentKeepalive = Optional.empty();
             } else {
+                try {
+                    for (final String bound : trimmed.split("-", 2))
+                        Integer.parseInt(bound.trim());
+                } catch (final NumberFormatException e) {
+                    throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE, trimmed, e);
+                }
                 this.persistentKeepalive = Optional.of(trimmed);
             }
             return this;

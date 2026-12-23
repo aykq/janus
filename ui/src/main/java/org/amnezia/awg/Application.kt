@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 import java.util.Locale
 
@@ -170,8 +171,13 @@ class Application : android.app.Application() {
 
                 Log.i(TAG, "Reconnecting ${activeTunnels.size} tunnel(s) after network change: $oldType -> $newType")
 
+                val backend = getBackend()
                 for (tunnel in activeTunnels) {
                     try {
+                        if (backend is GoBackend) {
+                            withContext(Dispatchers.IO) { backend.reconnect(tunnel) }
+                            continue
+                        }
                         Log.d(TAG, "Disconnecting tunnel: ${tunnel.name}")
                         // Toggle tunnel off and on to reconnect
                         tunnel.setStateAsync(org.amnezia.awg.backend.Tunnel.State.DOWN)

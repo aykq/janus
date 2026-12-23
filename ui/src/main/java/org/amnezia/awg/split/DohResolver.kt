@@ -5,6 +5,7 @@
 
 package org.amnezia.awg.split
 
+import android.net.Network
 import android.net.TrafficStats
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
@@ -24,13 +25,13 @@ object DohResolver {
     private const val TIMEOUT_MS = 3000
     private const val TRAFFIC_TAG = 0x4d4b // "MK"
 
-    fun resolve(url: String, host: String): List<InetAddress> {
+    fun resolve(url: String, host: String, network: Network? = null): List<InetAddress> {
         val name = IDN.toASCII(host.trimEnd('.'))
         val result = ArrayList<InetAddress>()
         var lastError: IOException? = null
         for (type in intArrayOf(TYPE_A, TYPE_AAAA)) {
             try {
-                result += query(url, name, type)
+                result += query(url, name, type, network)
             } catch (e: IOException) {
                 lastError = e
             }
@@ -40,10 +41,10 @@ object DohResolver {
         return result
     }
 
-    private fun query(url: String, name: String, type: Int): List<InetAddress> {
+    private fun query(url: String, name: String, type: Int, network: Network?): List<InetAddress> {
         val body = buildQuery(name, type)
         TrafficStats.setThreadStatsTag(TRAFFIC_TAG) // untagged sockets trip StrictMode in debug
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = (network?.openConnection(URL(url)) ?: URL(url).openConnection()) as HttpURLConnection
         try {
             conn.connectTimeout = TIMEOUT_MS
             conn.readTimeout = TIMEOUT_MS

@@ -23,6 +23,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import androidx.annotation.Nullable;
 
@@ -633,7 +634,7 @@ public final class Interface {
         final StringBuilder sb = new StringBuilder();
         if (!addresses.isEmpty())
             sb.append("Address = ").append(Attribute.join(addresses)).append('\n');
-        if (!dnsServers.isEmpty()) {
+        if (!dnsServers.isEmpty() || !dnsSearchDomains.isEmpty()) {
             final List<String> dnsServerStrings = dnsServers.stream().map(InetAddress::getHostAddress).collect(Collectors.toList());
             dnsServerStrings.addAll(dnsSearchDomains);
             sb.append("DNS = ").append(Attribute.join(dnsServerStrings)).append('\n');
@@ -888,11 +889,15 @@ public final class Interface {
         }
 
         public Builder parseExcludedApplications(final CharSequence apps) {
-            return excludeApplications(List.of(Attribute.split(apps)));
+            return excludeApplications(parseApplications(apps));
         }
 
         public Builder parseIncludedApplications(final CharSequence apps) {
-            return includeApplications(List.of(Attribute.split(apps)));
+            return includeApplications(parseApplications(apps));
+        }
+
+        private static List<String> parseApplications(final CharSequence apps) {
+            return Stream.of(Attribute.split(apps)).filter(app -> !app.isEmpty()).collect(Collectors.toList());
         }
 
         public Builder parseListenPort(final String listenPort) throws BadConfigException {

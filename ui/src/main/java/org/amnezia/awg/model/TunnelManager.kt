@@ -251,11 +251,12 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State = withContext(Dispatchers.Main.immediate) {
         var newState = tunnel.state
+        val wasUp = newState == Tunnel.State.UP
         var throwable: Throwable? = null
         try {
             newState = withContext(Dispatchers.IO) { getBackend().setState(tunnel, state, tunnel.getConfigAsync()) }
-            if (newState == Tunnel.State.UP) connectedSince.getOrPut(tunnel.name) { System.currentTimeMillis() }
-            else connectedSince.remove(tunnel.name)
+            if (newState != Tunnel.State.UP) connectedSince.remove(tunnel.name)
+            else if (!wasUp || tunnel.name !in connectedSince) connectedSince[tunnel.name] = System.currentTimeMillis()
             if (newState == Tunnel.State.UP)
                 lastUsedTunnel = tunnel
         } catch (e: Throwable) {

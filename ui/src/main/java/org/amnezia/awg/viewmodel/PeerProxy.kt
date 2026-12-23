@@ -169,7 +169,7 @@ class PeerProxy : BaseObservable, Parcelable {
     }
 
     private fun setInterfaceDns(dnsServers: CharSequence) {
-        val newDnsRoutes = Attribute.split(dnsServers).filter { !it.contains(":") }.map { "$it/32" }
+        val newDnsRoutes = Attribute.split(dnsServers).filter { IPV4_ADDRESS.matches(it) }.map { "$it/32" }
         if (allowedIpsState == AllowedIpsState.CONTAINS_IPV4_PUBLIC_NETWORKS) {
             val input = getAllowedIpsSet()
             // Yes, this is quadratic in the number of DNS servers, but most users have 1 or 2.
@@ -290,5 +290,6 @@ class PeerProxy : BaseObservable, Parcelable {
             "193.0.0.0/8", "194.0.0.0/7", "196.0.0.0/6", "200.0.0.0/5", "208.0.0.0/4"
         )
         private val IPV4_WILDCARD = setOf("0.0.0.0/0")
+        private val IPV4_ADDRESS = Regex("""\d{1,3}(\.\d{1,3}){3}""")
     }
 }

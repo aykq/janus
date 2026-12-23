@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.amnezia.awg.backend.GoBackend
 import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.split.PrivateDns
 import org.amnezia.awg.split.SplitMode
@@ -95,7 +96,12 @@ class SplitTunnelViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val active = JanusApplication.getTunnelManager().getTunnels().filter { it.state == Tunnel.State.UP }
             try {
+                val backend = JanusApplication.getBackend()
                 for (tunnel in active) {
+                    if (backend is GoBackend) {
+                        withContext(Dispatchers.IO) { backend.reconnect(tunnel) }
+                        continue
+                    }
                     tunnel.setStateAsync(Tunnel.State.DOWN)
                     delay(300)
                     tunnel.setStateAsync(Tunnel.State.UP)
