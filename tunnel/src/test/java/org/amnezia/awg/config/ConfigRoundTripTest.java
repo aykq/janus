@@ -160,6 +160,7 @@ public class ConfigRoundTripTest {
         final Config config = parse(minimal("", "Endpoint = [2001:db8::1]:51820\n"));
         assertTrue(config.toAwgQuickString().contains("Endpoint = [2001:db8::1]:51820\n"));
         assertEquals(config.getPeers(), parse(config.toAwgQuickString()).getPeers());
+        assertTrue(config.toAwgUserspaceString().contains("endpoint=[2001:db8:0:0:0:0:0:1]:51820\n"));
     }
 
     @Test
@@ -204,6 +205,12 @@ public class ConfigRoundTripTest {
         final Config config = parse(minimal("DNS = 10.0.0.1, corp.example\n", ""));
         assertEquals(Collections.singleton("corp.example"), config.getInterface().getDnsSearchDomains());
         assertEquals(config.getInterface().getDnsSearchDomains(), parse(config.toAwgQuickString()).getInterface().getDnsSearchDomains());
+    }
+
+    @Ignore("BUG: KeyPair has no equals, so identical configs compare unequal and an unchanged save restarts the tunnel")
+    @Test
+    public void identicalConfigsAreEqual() throws Exception {
+        assertEquals(parse(FULL), parse(FULL));
     }
 
     @Ignore("BUG: DNS line with only search domains is dropped when the config is saved")

@@ -75,6 +75,14 @@ class ConfigProxyTest {
         assertFalse(proxy.peers[0].isAbleToExcludePrivateIps)
     }
 
+    @Ignore("BUG: without a DNS line '/32' is added to AllowedIPs and the config cannot be saved")
+    @Test
+    fun excludingPrivateIpsWorksWithoutDns() {
+        val proxy = ConfigProxy(parse("[Interface]\nPrivateKey = $private\n[Peer]\nPublicKey = $public\nAllowedIPs = 0.0.0.0/0\n"))
+        proxy.peers[0].setExcludingPrivateIps(true)
+        proxy.resolve()
+    }
+
     @Ignore("BUG: a DNS search domain becomes 'corp.example/32' in AllowedIPs and the config cannot be saved")
     @Test
     fun excludingPrivateIpsWorksWithADnsSearchDomain() {
