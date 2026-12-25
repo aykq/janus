@@ -7,13 +7,16 @@ package org.amnezia.awg.split
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.util.Log
 import kotlinx.coroutines.runBlocking
 import org.amnezia.awg.backend.GoBackend
 import org.amnezia.awg.backend.SplitPlan
 import org.amnezia.awg.backend.UnderlyingNetwork
 import org.amnezia.awg.config.Config
+import org.amnezia.awg.config.InetNetwork
 import java.net.InetAddress
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -55,6 +58,7 @@ class SplitRouteProvider(private val context: Context) : GoBackend.SplitTunnelPr
             bypassIps = bypassHost?.let { merged[it] } ?: emptyList(),
             dnsServers = config.`interface`.dnsServers.map { it.hostAddress!! },
             privateDnsIps = tunnelDnsHost?.let { merged[it] } ?: emptyList(),
+            localNetworks = if (settings.allowLocalNetwork) localNetworks(config) else emptyList(),
             ownPackage = context.packageName,
             isInstalled = ::isInstalled,
         ))
@@ -64,6 +68,17 @@ class SplitRouteProvider(private val context: Context) : GoBackend.SplitTunnelPr
         Log.i(TAG, "Split plan: apps=${settings.appsMode.key}(${plan.excludedApps.size + plan.includedApps.size}) " +
                 "sites=${settings.sitesMode.key}(${sites.size} site, ${hosts.size} host, $routeCount route)")
         return plan
+    }
+
+    private fun localNetworks(config: Config): List<String> {
+        val network = UnderlyingNetwork.find(context) ?: return emptyList()
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
+        val capabilities = manager.getNetworkCapabilities(network) ?: return emptyList()
+        if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+            return emptyList()
+        val links = manager.getLinkProperties(network)?.linkAddresses.orEmpty()
+            .map { InetNetwork.parse("${it.address.hostAddress!!.substringBefore('%')}/${it.prefixLength}") }
+        return LocalNetworks.routes(links, config.peers.flatMap { it.allowedIps })
     }
 
     private fun isInstalled(pkg: String) = try {

@@ -6,6 +6,8 @@
 package org.amnezia.awg.split
 
 import org.amnezia.awg.backend.SplitPlan
+import org.amnezia.awg.config.InetAddresses
+import org.amnezia.awg.config.InetNetwork
 
 object SplitPlanner {
     data class Input(
@@ -18,6 +20,7 @@ object SplitPlanner {
         val bypassIps: List<String>,
         val dnsServers: List<String>,
         val privateDnsIps: List<String>,
+        val localNetworks: List<String>,
         val ownPackage: String,
         val isInstalled: (String) -> Boolean,
     )
@@ -31,17 +34,24 @@ object SplitPlanner {
         else emptyList()
         val sitesInclude = input.enabled && input.sitesMode == SplitMode.INCLUDE
 
-        val excludedRoutes = ((if (sitesInclude) emptyList() else siteRoutes) + input.bypassIps.map(::hostRoute)).distinct()
+        val excludedRoutes = ((if (sitesInclude) emptyList() else siteRoutes) + input.bypassIps.map(::hostRoute) + input.localNetworks).distinct()
         val includedRoutes = if (sitesInclude && siteRoutes.isNotEmpty())
             // Android validates Private DNS over the VPN network; without a route it reports no internet.
             (siteRoutes + (input.dnsServers + input.privateDnsIps).map(::hostRoute)).distinct()
         else null
+
+        // A VPN's DNS server often has a private address; on a matching local network it would leave the tunnel.
+        val localNetworks = input.localNetworks.map(InetNetwork::parse)
+        val pinnedRoutes = input.dnsServers
+            .filter { dns -> localNetworks.any { LocalNetworks.contains(it, InetAddresses.parse(dns)) } }
+            .map(::hostRoute)
 
         return SplitPlan(
             if (input.appsMode == SplitMode.EXCLUDE) apps else emptySet(),
             if (input.appsMode == SplitMode.INCLUDE) apps else emptySet(),
             excludedRoutes,
             includedRoutes,
+            pinnedRoutes,
         )
     }
 

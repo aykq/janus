@@ -785,6 +785,10 @@ public final class GoBackend implements Backend {
                         Log.w(TAG, "Skipping invalid excluded route " + route, e);
                     }
                 }
+                for (final String route : plan.getPinnedRoutes()) {
+                    final InetNetwork net = InetNetwork.parse(route);
+                    builder.addRoute(net.getAddress(), net.getMask());
+                }
                 Log.i(TAG, "Excluded " + plan.getExcludedRoutes().size() + " route(s) from tunnel");
             }
         }

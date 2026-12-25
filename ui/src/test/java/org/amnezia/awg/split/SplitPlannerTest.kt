@@ -16,6 +16,7 @@ class SplitPlannerTest {
         bypassIps: List<String> = emptyList(),
         dnsServers: List<String> = listOf("10.2.0.1"),
         privateDnsIps: List<String> = emptyList(),
+        localNetworks: List<String> = emptyList(),
         installed: Set<String> = apps,
     ) = SplitPlanner.Input(
         enabled = enabled,
@@ -27,6 +28,7 @@ class SplitPlannerTest {
         bypassIps = bypassIps,
         dnsServers = dnsServers,
         privateDnsIps = privateDnsIps,
+        localNetworks = localNetworks,
         ownPackage = "tr.aykq.janus",
         isInstalled = { it in installed },
     )
@@ -116,6 +118,33 @@ class SplitPlannerTest {
         assertTrue(plan.excludedApps.isEmpty())
         assertEquals(listOf("76.76.2.11/32"), plan.excludedRoutes)
         assertNull(plan.includedRoutes)
+    }
+
+    @Test
+    fun localNetworkIsExcludedEvenWithSplitDisabled() {
+        val plan = SplitPlanner.plan(input(enabled = false, localNetworks = listOf("192.168.1.0/24")))
+        assertEquals(listOf("192.168.1.0/24"), plan.excludedRoutes)
+        assertTrue(plan.pinnedRoutes.isEmpty())
+        assertNull(plan.includedRoutes)
+    }
+
+    @Test
+    fun tunnelDnsInsideTheLocalNetworkStaysInTheTunnel() {
+        val plan = SplitPlanner.plan(input(
+            dnsServers = listOf("10.2.0.1", "1.1.1.1", "fd00::1"),
+            localNetworks = listOf("10.0.0.0/8", "fd00:0:0:0:0:0:0:0/64"),
+        )).merge(setOf("com.brave.browser"), emptySet())
+        assertEquals(listOf("10.2.0.1/32", "fd00::1/128"), plan.pinnedRoutes)
+    }
+
+    @Test
+    fun localNetworkDoesNotChangeTheIncludedRoutes() {
+        val plan = SplitPlanner.plan(input(
+            sitesMode = SplitMode.INCLUDE,
+            resolved = mapOf("ipinfo.io" to listOf("34.117.59.81")),
+            localNetworks = listOf("192.168.1.0/24"),
+        ))
+        assertEquals(listOf("34.117.59.81/32", "10.2.0.1/32"), plan.includedRoutes)
     }
 
     @Test

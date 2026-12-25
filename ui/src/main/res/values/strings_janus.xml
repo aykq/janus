@@ -49,6 +49,9 @@
     <string name="language_turkish" translatable="false">Türkçe</string>
 
     <string name="split_title">Split tunnel</string>
+    <string name="split_local_network">Allow local network access</string>
+    <string name="split_local_network_description">Reach devices on your current Wi-Fi, such as a printer, NAS or router, without the VPN. Internet traffic stays in the VPN. On public Wi-Fi, keep this off.</string>
+    <string name="split_local_network_unsupported">Local network access needs Android 13 or newer.</string>
     <string name="split_enabled">Split tunnel</string>
     <string name="split_description">Depending on the mode, the apps and sites you pick either stay outside the VPN or are the only ones that use it.</string>
     <string name="split_tab_apps">Apps</string>

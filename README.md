@@ -22,6 +22,8 @@ well as AmneziaWG servers. Janus is a fork of
   itself. Each list works in one of two modes:
   - **Keep outside VPN:** the selected apps and sites go out directly, everything else uses the VPN.
   - **Only these use VPN:** only the selected apps and sites use the VPN.
+- **Local network access** (off by default): reach your printer, NAS or router while internet traffic
+  stays in the VPN. Needs Android 13 or newer.
 - **DPI protection:** adds junk packets that can help on networks that block VPN traffic. Works
   with plain WireGuard servers too.
 - **Quick Settings tile** to connect or disconnect from the notification shade.

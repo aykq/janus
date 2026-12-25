@@ -38,6 +38,7 @@ class SplitInputTest {
                 bypassIps = emptyList(),
                 dnsServers = listOf("10.2.0.1"),
                 privateDnsIps = emptyList(),
+                localNetworks = emptyList(),
                 ownPackage = "tr.aykq.janus",
                 isInstalled = { true },
             )

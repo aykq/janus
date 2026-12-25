@@ -16,19 +16,22 @@ import androidx.annotation.Nullable;
 
 @NonNullForAll
 public final class SplitPlan {
-    public static final SplitPlan EMPTY = new SplitPlan(Collections.emptySet(), Collections.emptySet(), Collections.emptyList(), null);
+    public static final SplitPlan EMPTY = new SplitPlan(Collections.emptySet(), Collections.emptySet(), Collections.emptyList(), null, Collections.emptyList());
 
     private final Set<String> excludedApps;
     private final Set<String> includedApps;
     private final List<String> excludedRoutes;
     @Nullable private final List<String> includedRoutes;
+    private final List<String> pinnedRoutes;
 
     public SplitPlan(final Set<String> excludedApps, final Set<String> includedApps,
-                     final List<String> excludedRoutes, @Nullable final List<String> includedRoutes) {
+                     final List<String> excludedRoutes, @Nullable final List<String> includedRoutes,
+                     final List<String> pinnedRoutes) {
         this.excludedApps = Collections.unmodifiableSet(new LinkedHashSet<>(excludedApps));
         this.includedApps = Collections.unmodifiableSet(new LinkedHashSet<>(includedApps));
         this.excludedRoutes = Collections.unmodifiableList(excludedRoutes);
         this.includedRoutes = includedRoutes == null ? null : Collections.unmodifiableList(includedRoutes);
+        this.pinnedRoutes = Collections.unmodifiableList(pinnedRoutes);
     }
 
     public Set<String> getExcludedApps() { return excludedApps; }
@@ -41,6 +44,8 @@ public final class SplitPlan {
     @Nullable
     public List<String> getIncludedRoutes() { return includedRoutes; }
 
+    public List<String> getPinnedRoutes() { return pinnedRoutes; }
+
     public SplitPlan merge(final Set<String> configExcludedApps, final Set<String> configIncludedApps) {
         final Set<String> included = new LinkedHashSet<>(configIncludedApps);
         included.addAll(includedApps);
@@ -50,6 +55,6 @@ public final class SplitPlan {
             excluded.addAll(configExcludedApps);
             excluded.addAll(excludedApps);
         }
-        return new SplitPlan(excluded, included, excludedRoutes, includedRoutes);
+        return new SplitPlan(excluded, included, excludedRoutes, includedRoutes, pinnedRoutes);
     }
 }

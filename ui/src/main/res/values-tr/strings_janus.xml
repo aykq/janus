@@ -15,6 +15,9 @@
     <string name="dpi_preset">DPI koruması (junk paketleri)</string>
     <string name="dpi_preset_applied">Junk paketleri eklendi (Jc 4, Jmin 40, Jmax 70). Kaydetmeyi unutma.</string>
     <string name="split_title">Split tunnel</string>
+    <string name="split_local_network">Yerel ağ erişimine izin ver</string>
+    <string name="split_local_network_description">Bağlı olduğun Wi-Fi\'daki yazıcı, NAS, modem gibi cihazlara VPN\'siz erişilir. İnternet trafiği VPN\'de kalır. Herkese açık Wi-Fi\'da kapalı tut.</string>
+    <string name="split_local_network_unsupported">Yerel ağ erişimi Android 13 ve üstünü gerektirir.</string>
     <string name="split_enabled">Split tunnel</string>
     <string name="split_description">Seçtiğin uygulamalar ve siteler ayarladığın moda göre VPN dışında kalır ya da yalnız onlar VPN\'den geçer.</string>
     <string name="split_tab_apps">Uygulamalar</string>

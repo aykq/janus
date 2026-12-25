@@ -36,6 +36,7 @@ object SplitStore {
     private val CACHE = stringPreferencesKey("split_sites_cache")
     private val DOH_URL = stringPreferencesKey("split_doh_url")
     private val PRIVATE_DNS_BYPASS = booleanPreferencesKey("split_private_dns_bypass")
+    private val ALLOW_LOCAL_NETWORK = booleanPreferencesKey("split_allow_local_network")
     private val LAST_DETECTED_PRIVATE_DNS = stringPreferencesKey("split_last_detected_private_dns")
 
     data class Settings(
@@ -48,6 +49,7 @@ object SplitStore {
         val sitesIncluded: List<String>,
         val dohUrl: String,
         val privateDnsBypass: Boolean,
+        val allowLocalNetwork: Boolean,
         val lastDetectedPrivateDns: String,
         val cache: Map<String, List<String>>,
     ) {
@@ -70,6 +72,7 @@ object SplitStore {
         sitesIncluded = (this[SITES_INCLUDED] ?: emptySet()).sorted(),
         dohUrl = this[DOH_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_DOH_URL,
         privateDnsBypass = this[PRIVATE_DNS_BYPASS] ?: false,
+        allowLocalNetwork = this[ALLOW_LOCAL_NETWORK] ?: false,
         lastDetectedPrivateDns = this[LAST_DETECTED_PRIVATE_DNS] ?: "",
         cache = decodeCache(this[CACHE]),
     )
@@ -110,6 +113,8 @@ object SplitStore {
     suspend fun setDohUrl(url: String) = edit { it[DOH_URL] = url.trim() }
 
     suspend fun setPrivateDnsBypass(enabled: Boolean) = edit { it[PRIVATE_DNS_BYPASS] = enabled }
+
+    suspend fun setAllowLocalNetwork(enabled: Boolean) = edit { it[ALLOW_LOCAL_NETWORK] = enabled }
 
     suspend fun setLastDetectedPrivateDns(host: String) = edit { it[LAST_DETECTED_PRIVATE_DNS] = host }
 
