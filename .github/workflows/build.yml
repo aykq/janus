@@ -93,9 +93,13 @@ jobs:
         "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks "$RUNNER_TEMP/janus-release.p12" --ks-pass env:KEYSTORE_PASSWORD --ks-key-alias janus --out "$APK" ./ui/build/outputs/apk/release/ui-release-unsigned.apk
         "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
         SUM="$(sha256sum "$APK" | cut -d' ' -f1)"
+        # A republish replaces the release; keep the change list written into its notes.
+        OLD_NOTES="$(gh release view "$TAG" --json body --jq .body 2>/dev/null || true)"
+        CHANGES="$(tr -d '\r' <<<"$OLD_NOTES" | sed -e '1d' -e '/^<!-- janus-update/,$d' | sed -e '/./,$!d')"
         {
           echo "Janus ${TAG#v} (build ${CODE})."
           echo
+          if [[ -n "$CHANGES" ]]; then printf '%s\n\n' "$CHANGES"; fi
           echo "<!-- janus-update"
           echo "versionCode: ${CODE}"
           echo "sha256: ${SUM}"

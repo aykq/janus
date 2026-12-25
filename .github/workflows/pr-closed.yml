@@ -1,45 +1,59 @@
 name: Candidate cleanup
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
+    branches: [master]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only print what would be done"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
   actions: write
+  pull-requests: read
+
+concurrency:
+  group: candidate-cleanup
+  cancel-in-progress: false
 
 jobs:
   cleanup:
-    if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.event.pull_request.user.login == 'dependabot[bot]' || github.event.pull_request.head.ref == 'upstream-sync')
     runs-on: ubuntu-latest
     steps:
-    - name: Check whether a candidate release existed
-      id: candidate
+    - name: Delete candidate releases of closed pull requests
+      shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
+        DRY_RUN: ${{ inputs.dry_run || false }}
       run: |
         set -euo pipefail
-        if gh release view "pr-${PR_NUMBER}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-          echo "existed=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "existed=false" >> "$GITHUB_OUTPUT"
+        run() { if [[ "$DRY_RUN" == true ]]; then echo "Would run: $*"; else "$@"; fi; }
+
+        TAGS="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+        CLOSED=()
+        REPUBLISH=false
+        for TAG in $TAGS; do
+          [[ "$TAG" =~ ^pr-([0-9]+)$ ]] || continue
+          PR="$(gh api "repos/$GITHUB_REPOSITORY/issues/${BASH_REMATCH[1]}" --jq '[.state, (.pull_request.merged_at != null), (.closed_by.login // "")] | join(" ")')"
+          read -r STATE MERGED CLOSED_BY <<<"$PR"
+          echo "$TAG: state=$STATE merged=$MERGED closed_by=$CLOSED_BY"
+          [[ "$STATE" == closed ]] || continue
+          CLOSED+=("$TAG")
+          if [[ "$MERGED" == false && "$CLOSED_BY" != "dependabot[bot]" ]]; then REPUBLISH=true; fi
+        done
+        if (( ${#CLOSED[@]} == 0 )); then echo "Nothing to clean up"; exit 0; fi
+
+        # Devices only install a higher build number, so rolling back needs a fresh build of the latest release.
+        if [[ "$REPUBLISH" == true ]]; then
+          LATEST="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          [[ "$LATEST" == v* ]] || { echo "Unexpected latest release: $LATEST" >&2; exit 1; }
+          run gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref master -f ref="$LATEST"
         fi
-    - name: Delete candidate release
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: gh release delete "pr-${{ github.event.pull_request.number }}" --cleanup-tag --yes -R "$GITHUB_REPOSITORY" || true
-    - name: Republish the latest release so devices can roll back
-      # Only rebuild when a candidate actually existed and the user rejected it; otherwise this hides other open candidates behind a pointless higher run_number.
-      if: >-
-        steps.candidate.outputs.existed == 'true' &&
-        github.event.pull_request.merged == false &&
-        github.event.sender.login != 'dependabot[bot]'
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        set -euo pipefail
-        TAG="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
-        gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref "$TAG" -f ref="$TAG"
+        for TAG in "${CLOSED[@]}"; do
+          run gh release delete "$TAG" --cleanup-tag --yes -R "$GITHUB_REPOSITORY"
+        done
