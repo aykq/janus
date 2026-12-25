@@ -75,6 +75,8 @@ class SplitTunnelViewModel(app: Application) : AndroidViewModel(app) {
     fun restoreSite(entry: String) = changed { SplitStore.restoreSite(entry) }
     fun setPrivateDnsBypass(on: Boolean) = changed { SplitStore.setPrivateDnsBypass(on) }
 
+    fun setAllowLocalNetwork(on: Boolean) = changed { SplitStore.setAllowLocalNetwork(on) }
+
     suspend fun addSite(raw: String): Boolean {
         val ok = SplitStore.addSite(raw) != null
         if (ok) markPending()

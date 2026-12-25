@@ -23,6 +23,8 @@ ve AmneziaWG sunucularıyla çalışır. Janus,
   kendisi bulur. Her liste iki moddan biriyle çalışır:
   - **VPN dışında tut:** seçilen uygulama ve siteler doğrudan gider, geri kalan her şey VPN'den.
   - **Sadece bunlar VPN'den:** yalnızca seçilen uygulama ve siteler VPN'i kullanır.
+- **Yerel ağ erişimi** (varsayılan kapalı): internet trafiği VPN'de kalırken yazıcı, NAS ve modem gibi
+  cihazlara erişin. Android 13 veya üstü gerekir.
 - **DPI koruması:** VPN trafiğini engelleyen ağlarda işe yarayabilecek junk paketleri ekler. Düz
   WireGuard sunucularıyla da çalışır.
 - **Hızlı Ayarlar kutucuğu:** bildirim panelinden bağlanıp bağlantıyı kesebilirsiniz.

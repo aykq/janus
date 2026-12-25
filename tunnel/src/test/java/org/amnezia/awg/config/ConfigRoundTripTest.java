@@ -226,7 +226,7 @@ public class ConfigRoundTripTest {
     public void emptyIncludedApplicationsDoesNotCancelExclusions() throws Exception {
         final Interface iface = parse(minimal("IncludedApplications =\n", "")).getInterface();
         final SplitPlan plan = new SplitPlan(new LinkedHashSet<>(Collections.singleton("org.bank")),
-                Collections.emptySet(), Collections.emptyList(), null)
+                Collections.emptySet(), Collections.emptyList(), null, Collections.emptyList())
                 .merge(iface.getExcludedApplications(), iface.getIncludedApplications());
         assertEquals(Collections.singleton("org.bank"), plan.getExcludedApps());
     }
@@ -234,7 +234,7 @@ public class ConfigRoundTripTest {
     @Test
     public void configAppListsMergeWithTheSplitPlanWithoutMixingModes() {
         final SplitPlan plan = new SplitPlan(Collections.singleton("plan.excluded"), Collections.emptySet(),
-                Collections.emptyList(), null);
+                Collections.emptyList(), null, Collections.emptyList());
         assertEquals(new LinkedHashSet<>(Arrays.asList("conf.excluded", "plan.excluded")),
                 plan.merge(Collections.singleton("conf.excluded"), Collections.emptySet()).getExcludedApps());
         final SplitPlan included = plan.merge(Collections.emptySet(), Collections.singleton("conf.included"));

@@ -137,6 +137,16 @@ fun SplitTunnelScreen(viewModel: SplitTunnelViewModel, onBack: () -> Unit) {
                     supportingContent = { Text(stringResource(R.string.split_description)) },
                     trailingContent = { Switch(checked = settings.enabled, onCheckedChange = viewModel::setEnabled) },
                 )
+                val localSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                ListItem(
+                    headlineContent = { Text(stringResource(R.string.split_local_network)) },
+                    supportingContent = {
+                        Text(stringResource(if (localSupported) R.string.split_local_network_description else R.string.split_local_network_unsupported))
+                    },
+                    trailingContent = {
+                        Switch(checked = localSupported && settings.allowLocalNetwork, onCheckedChange = viewModel::setAllowLocalNetwork, enabled = localSupported)
+                    },
+                )
                 PrimaryTabRow(selectedTabIndex = tab) {
                     Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text(stringResource(R.string.split_tab_apps)) })
                     Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text(stringResource(R.string.split_tab_sites)) })
